@@ -1,642 +1,193 @@
-# 医学 Agent 在线策略蒸馏（OPSD / OPCD / OPD）实验记录
+# MedAgentBench OPD 实验 — 第二轮：任务背景、过程记录与问题分析
 
-> **项目目标**：将线上医学 Agent（nanobot）接入 OpenClaw-RL 框架，通过在线策略蒸馏（OPD）实时训练本地医学语言模型，提升问答质量。
->
-> **当前最佳结果**（Run6，2026-06-09）：Qwen3-32B teacher → Qwen3-8B student，无 judge，delta **+0.130**（相比 Run1 的 -0.053 提升了 0.183 分）
->
-> **术语说明**：
-> - **OPD**（Online Policy Distillation，在线策略蒸馏）：框架名称，通用概念
-> - **OPSD**（Online Policy **Self**-Distillation，在线策略**自**蒸馏）：teacher = student（同模型自蒸馏）
-> - **OPCD**（On-Policy Continual Distillation）：论文（arXiv 2602.12275）中对 OPSD 这类方法的学术称呼
-> - **纯 OPD**：teacher 为真正的大模型（Qwen3-32B），student 为小模型（Qwen3-8B），无 judge 过滤
+> **结论（TL;DR）**：第二轮修复了第一轮的三个致命缺陷（Qwen3 `<think>` 污染训练数据、评测任务无 ground truth、FHIR 报错被误计成功），完整跑通了 Step1-4 + merge 全流程（240条干净rollout → 668条OPD训练样本 → 168步训练 → merge），但在唯一有真实 ground truth 的任务类型（task1，MRN 查询）上，**OPD 训练相比 base 模型零可衡量收益**——base 和 OPD 在新生成的、无数据泄露的20题评测集上表现完全一致。根因排查发现瓶颈根本不在模型训练，而在评测/推理时的 prompt 缺少 HAPI FHIR 查询参数格式说明；更深层地，给 OPD 当"老师"的 GPT-5.4 judge 自己在生成训练 hint 时，绝大多数情况下教的也是错误的 FHIR 查询语法，说明这一轮 OPD 的教师信号本身存在质量缺陷。本轮工作到此暂停，按约定先完成本报告，task8-10（多步写操作任务）自建验证器的后续工作尚未开始。
 
 ---
 
-## Run 历史总览
+## 0. 这份文档是什么
 
-| Run | 分支 | Student | Teacher | Judge | LR | 步数 | 接受率 | 初始Loss | 末步Loss | **Delta** |
-|---|---|---|---|---|---|---|---|---|---|---|
-| Run1 | master (原) | Qwen3.5-9B | 9B(self) | 9B(self) | 5e-7 | 110 | 88% | -0.78 | -0.80 | -0.053 |
-| Run2 | run2-gpt-judge-analysis | Qwen3.5-9B | 9B(self) | GPT-5.4 | 5e-7 | 48 | ~83% | — | — | N/A |
-| Run3 | run3 | Qwen3.5-9B | 9B(self) | GPT-5.4 | 1e-6 | 116 | ~83% | — | — | N/A |
-| Run4 | **run4** | Qwen3.5-9B | 9B(self) | GPT-5.4 | **2e-6** | 109 | ~83% | -0.72 | -0.58 | **-0.090** |
-| Run5 | **run5-opcd** | Qwen3-8B | **32B(真实)** | GPT-5.4 | 1e-6 | 233 | 83.1% | -0.16 | -0.90 | **+0.070** |
-| Run6 | **run6-nojudge** | Qwen3-8B | **32B(真实)** | **无** | 1e-6 | 229 | **100%** | -0.43 | -1.08 | **+0.130** |
-
-> 详细分析见各分支 README：[Run4](https://github.com/Ctrl-Alt-Wang/OnPolicy-openclaw/tree/run4/runs/run4) · [Run5](https://github.com/Ctrl-Alt-Wang/OnPolicy-openclaw/tree/run5-opcd/runs/run5) · [Run6](https://github.com/Ctrl-Alt-Wang/OnPolicy-openclaw/tree/run6-nojudge/runs/run6)
+应用户要求，本文档完整记录了 MedAgentBench OPD 实验第二轮的任务背景、协作过程、遇到的问题及排查分析，目的是把这一轮踩过的坑和得出的结论沉淀下来，供后续轮次或团队成员复用。内容来自与 Claude Code 的一次连续会话（服务器 117.50.216.160:23，项目目录 `/workspace/medclaw-opd/`）。
 
 ---
-Run1:
-<img width="2445" height="885" alt="image" src="https://github.com/user-attachments/assets/edb07f31-4b11-44f9-8c42-b485ef5b63ba" />
-Run2:
-<img width="2421" height="900" alt="image" src="https://github.com/user-attachments/assets/0d327d5e-24d7-4c04-996c-1ef04792190c" />
-Run3:
-<img width="2406" height="926" alt="image" src="https://github.com/user-attachments/assets/02d327e8-b1b6-45e0-b07e-891c8e954e2e" />
-Run4:
-<img width="2400" height="903" alt="image" src="https://github.com/user-attachments/assets/30e2da9a-3d0b-4fb2-b1b5-d2f19fb70b27" />
 
+## 1. 任务背景
 
-Run5:
-<img width="2391" height="903" alt="image" src="https://github.com/user-attachments/assets/457b44c3-0e7b-485e-93e3-59a10bc88cfa" />
+### 1.1 这是什么实验
 
+MedAgentBench 是一个基于 FHIR R4 协议的医疗 Agent 评测基准：Agent 需要对一个本地 HAPI FHIR Server 发出 GET/POST 请求，完成信息查询或病历写入，最终调用 `FINISH([answers])` 结束。共 100 道题，分 10 个任务类型（task1~task10，每类型10题）。
 
-Run6:
-<img width="2406" height="897" alt="image" src="https://github.com/user-attachments/assets/412cfe40-d5c2-4ee0-bf03-f5df54014de8" />
-
-Run7:
-<img width="2382" height="888" alt="image" src="https://github.com/user-attachments/assets/44db0da3-a996-4b20-937a-c42378bbd99d" />
-<img width="2403" height="894" alt="image" src="https://github.com/user-attachments/assets/4a4a84b8-1654-432e-9c03-2009056bba72" />
-Real Run7:
-<img width="2393" height="918" alt="image" src="https://github.com/user-attachments/assets/33319889-4e52-48bc-8835-e7a087950ee6" />
-<img width="2424" height="912" alt="image" src="https://github.com/user-attachments/assets/e8d81353-cd0f-4385-87dc-9b62aca6025d" />
-
-
-## 核心发现：替身问题（Surrogate Teacher Problem）
-
-**这是贯穿 Run1~5 的根本缺陷，在 Run6 中被解决。**
-
-### 什么是替身问题？
-
-在 OPCD/OPSD 框架中，teacher logprobs 不是在原始问题 `x` 上计算的，而是在 hint-augmented 上下文 `x + hint` 上计算的：
+本项目尝试用 **OPD（On-Policy Distillation，在线策略蒸馏）** 方法训练 Qwen3-8B，目标是看能否在 MedAgentBench 上相对 base 模型取得可衡量的成功率提升。OPD 的核心公式：
 
 ```
-原始问题（student 推理时见到的）:
-  User: "请问糖尿病二型如何治疗？"
-
-hint-augmented（teacher 计算 logprobs 时见到的）:
-  User: "请问糖尿病二型如何治疗？"
-  Hint: "你的回答遗漏了生活方式干预，应补充饮食控制和运动疗法..."
-
-student 学习目标: max P_teacher(y | x + hint)
-student 推理时: 只能用 P_student(y | x)
-→ 训练目标和推理场景不对齐！
+advantage = logp_teacher(hint | prompt) − logp_student(bad_action | prompt)
+loss = −(advantage × logp_student(bad_action | prompt))
 ```
 
-这个 hint-augmented teacher 是真实 teacher 的"替身"——它被 hint 操控，其分布不代表真实大模型在自然问题上的分布。
+即：用更强的 teacher 模型对 student 犯错时本该采取的正确动作（hint）打分，引导 student 降低重蹈错误动作的概率。这与本仓库 master/run6 等分支中 Qwen 医学问答 OPD 实验是同一方法论，但应用在了一个全新的、强调工具调用正确性的 agent 基准上。
 
-### 量化证据
+### 1.2 为什么有第二轮
 
-| 指标 | Run5（有 judge，替身）| Run6（无 judge，真实） |
+第一轮实验已经把 Step1-4 跑通一次，但结果不可信，原因有三个并发的致命缺陷：
+
+1. **Qwen3 默认开启 `<think>...</think>` 思考模式**，未做任何处理，导致 rollout 阶段采集到的全部"动作"实际上混杂了大段思考文本，训练数据被污染。
+2. **评测用的后30条任务（task8/9/10）`sol` 字段全是空列表 `[]`**，评分逻辑退化成"只要调用了 FINISH 就算对"，于是 base/opd 都跑出没有意义的低个位数百分比。
+3. **模型遇到 FHIR 连接失败后直接 FINISH(错误信息)，也被计为"成功"**，进一步污染了评测数字。
+
+第一轮跑完后用户提出："那该怎么办呢，如果按照你说的task1-7的话数据泄露了呀"——即：原计划用 task1-7 做训练、task8-10 做评测，但发现这个切分本身有数据泄露风险（以及之后发现的更根本问题：task7 同样没有 ground truth）。用户随后明确指示"重新跑吧"，于是开始第二轮，目标是把流程修干净、把评测做对。
+
+### 1.3 第二轮的监控方式
+
+第二轮训练耗时较长（最终 2小时32分），过程中用户多次发出几乎一致的监控指令："继续监控服务器117.50.216.160上的第二轮OPD pipeline。检查Step 1/2/3/4的运行状态，查看pipeline_v2.log和step2_v2.log的进展。如果某一步出错，诊断并修复。如果Step 4训练正在运行，汇报训练进展并设置下一次唤醒。" 这是一个典型的"长跑任务+周期性巡检+自动诊断修复"协作模式：助手负责发现问题并就地修复（如 CUDA OOM），不需要每次都向用户确认。
+
+---
+
+## 2. 第二轮的修复与执行过程
+
+### 2.1 修复 Qwen3 思考模式污染
+
+在 `01_collect_rollouts.py` 和 `05_eval_*.py` 的 `SYSTEM_PROMPT` 开头加 `/no_think\n` 前缀，并加了一道兜底正则：
+
+```python
+def strip_think(text):
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+```
+
+效果验证：第二轮 240 条 rollout 抽样检查，`action` 字段均为干净的 FHIR 调用（如 `GET http://localhost:8080/fhir/Patient?name=Maria+Alvarez&birthdate=1940-03-05`），没有任何 `<think>` 残留。（这条采样动作本身后来被发现是错误语法的一个早期信号，见第4节。）
+
+### 2.2 重新划分训练集
+
+把训练集从原计划的 `tasks[:70]`（task1-7）改为 `tasks[:60]`（task1-6），原意是留出 task7 做 hold-out 评测、避免数据泄露。但这个调整后来证明是徒劳的——见第3节，task7 同样没有可用 ground truth，留不留都没有意义。这是一个值得记录的教训：**在调整训练/评测切分之前，应该先确认"留出的那部分"是否真的具备可评分的 ground truth，而不是想当然地认为换个任务类型就能拿到干净的 hold-out 集**。
+
+### 2.3 Pipeline 整体调度
+
+写了 `pipeline_runner.py`，轮询 `rollouts_raw.jsonl` 行数 + `pgrep` 确认 Step1 结束后，顺序跑 Step2(`02_judge_and_hint.py`) → Step3(`03_prepare_opd_data.py`) → Step4(`04_train_opd.py`) → `merge_lora.py`，每步日志单独写文件，任何一步非零退出码即中止整条链路。这个"自动接力"脚本是本轮相对第一轮的一个流程改进——第一轮是手动逐步触发，第二轮做成了无人值守的链式调度，减少了监控时手动介入的频率。
+
+执行结果：
+
+| 步骤 | 状态 | 关键数据 |
 |---|---|---|
-| 初始 loss | **-0.16**（KL 散度被 hint 压缩）| **-0.43**（真实知识差距） |
-| 末步 loss | -0.90 | **-1.08** |
-| 接受率 | 83.1% | **100%** |
-| 评测 delta | +0.070 | **+0.130（+86%）** |
+| 01 rollout 收集 | ✅ | 60任务 × 4 rollout = 240条，全部 `/no_think` 干净 |
+| 02 GPT-5.4 judging | ✅ | 完成 |
+| 03 准备 OPD 数据 | ✅ | 668条训练样本（第一轮2174条，因训练任务数从70降到60，且本轮 judge 筛选更严） |
+| 04 OPD 训练 | ✅（中途修复了一次OOM，见2.4） | 168步 / 2 epoch / 2h32m(9189s)，loss 在 -0.30 ~ +0.22 间震荡，最终输出 "Training complete!" |
+| merge_lora | ✅ | 135s，输出到 `/workspace/medclaw-opd/checkpoints/qwen3-8b-opd-merged/`（~16.38GB） |
 
-> Run5 的 -0.16 初始 loss 揭示了问题：hint-augmented teacher 和 student 的分布人为地很接近，真正的知识差距被掩盖了。Run6 的 -0.43 才是 8B vs 32B 的真实距离。
+### 2.4 排查并修复的具体故障
 
-### 各 Run 失败/成功原因链
+#### (a) Step4 训练 CUDA OOM
 
-```
-Run1（lr=5e-7, 自蒸馏）→ delta -0.053
-  ↓ 问题: 自蒸馏无法引入新知识 + hint 质量受限于模型自身
+报错：`torch.OutOfMemoryError: CUDA out of memory. ... Process 66767 has 70.21 GiB memory in use. Process 86368 has 9.02 GiB memory in use.`
 
-Run2/3（GPT-5.4 judge, 自蒸馏）→ N/A（步数太少/loss W型）
-  ↓ 改进: judge 质量提升
-  ↓ 问题: teacher 仍是自身，替身问题依旧
+诊断：这两个进程不是训练进程，而是 Step1 rollout 收集阶段启动的 SGLang 推理服务，训练开始时仍驻留在 GPU 0 上没有被清理，挤占了显存。
 
-Run4（lr=2e-6，自蒸馏）→ delta -0.090
-  ↓ 问题: LR 过大（loss 不收敛）+ 自蒸馏循环游戏
+修复：`kill -9 66767 86368` 后再 `pkill -9 -f sglang` 做兜底清理，用 `nvidia-smi` 确认显存归零（0 MiB used / 81153 MiB free）后，写了 `train_merge_launcher.py`，在重新拉起 Step4 时额外注入环境变量 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，重跑成功。
 
-Run5（32B teacher + GPT judge）→ delta +0.070
-  ↓ 改进: 真实大模型 teacher 带来真实知识差距
-  ↓ 问题: 替身问题（hint-augmented 上下文）+ 17% 样本被丢弃
+这是一个具有复用价值的经验：**任何"rollout收集→训练"的链式 pipeline，在切换阶段前都应该显式确认上一阶段的推理服务进程已经退出，不能依赖进程自然结束**，尤其是 SGLang/vLLM 这类常驻服务在用脚本批量调用后不会自动退出。
 
-Run6（32B teacher + 无 judge）→ delta +0.130 ✓
-  ✓ 修复: teacher 在原始上下文计算 logprobs，消除替身
-  ✓ 修复: 100% 样本接受率，包括正向对齐信号
-```
+#### (b) SSH/PowerShell 层面的工具摩擦（非实验本身问题，但影响协作效率）
+
+- PowerShell 的 `Start-Sleep` 在工具调用链中被运行环境拦截（要求用 `run_in_background` 或轮询循环代替裸 sleep），改为把 `time.sleep(N)` 写进通过 SSH 执行的 Python 脚本内部，而不是在 PowerShell 层面跨多次调用串联睡眠。
+- 远程输出中包含 emoji/特殊 Unicode（如 wandb 日志里的 `⭐`、`﻿`）时，本机 PowerShell 默认 GBK 控制台编码无法显示，报编码错误。修复：所有 `ssh_run()` 的返回结果在打印前先 `encode("ascii", errors="replace").decode("ascii")`。
+
+#### (c) 评测脚本上传遗漏导致的低级错误
+
+一次诊断性评测因为我在写 PowerShell 上传代码时用了两个变量（`$py` 写了上传逻辑、`$py2` 才是真正执行的调用），实际执行时漏掉了 `05_eval_promptfix.py` 的上传，导致远程报 `python: can't open file '.../05_eval_promptfix.py': [Errno 2] No such file or directory`（exit code 2）。修复：显式补传该文件，`ls -la` 验证存在后重跑，问题消失。记录这一条是为了提醒：**多步骤的"先传文件再远程执行"模式，必须验证文件确实落地，不能假设变量名相近的两段代码已经被同等执行**。
 
 ---
 
-## 目录
+## 3. 评测方案的两次推翻（本轮最有价值的部分）
 
-- [整体架构与原理](#整体架构与原理)
-- [训练流程步骤](#训练流程步骤)
-- [环境配置](#环境配置)
-- [数据集准备](#数据集准备)
-- [脚本说明](#脚本说明)
-- [Bug 记录与修复](#bug-记录与修复)
-- [超参数分析](#超参数分析)
-- [训练日志分析](#训练日志分析)
-- [评测结果](#评测结果)
-- [经验总结与教训](#经验总结与教训)
-- [下一步计划](#下一步计划)
+### 3.1 第一次推翻：原计划的 hold-out 任务类型没有 ground truth
+
+第二轮原计划用 task7（`test_data_v1.json` 中 id 60-69）做 hold-out 评测。执行后发现一个此前完全没意识到的事实：
+
+> **MedAgentBench 官方仓库故意没有分发 `refsol.py`（标准评分模块）。** 项目目录 `envs/medagentbench/src/server/tasks/medagentbench/` 下只有 `eval.py`、`utils.py`、`__init__.py` 三个文件，`__init__.py` 里写的逻辑是检测到 `refsol.py` 不存在就直接报错退出，提示用户手动下载。`eval.py` 的评分函数是：
+> ```python
+> module_name = 'src.server.tasks.medagentbench.refsol'
+> refsol = importlib.import_module(module_name)
+> def eval(case_data, results, fhir_api_base):
+>     task_id = case_data['id'].split('_')[0]
+>     grader_func = getattr(refsol, task_id)
+>     ...
+> ```
+> 也就是说，**task2 到 task10（90/100道题）的评分逻辑完全依赖一个不存在的本地模块**，无从评分。唯一例外是 task1：它的题目数据里自带非空的 `sol` 字段（标准答案列表），可以脱离 `refsol.py` 直接做字符串/列表匹配评分。
+
+用 task7 跑评测时，因为 `sol` 全是 `[]`，评分规则实质上退化成了 `correct = (pred is not None)`——只要模型成功调用了一次 FINISH，不管内容对不对，都判定为"正确"。这就是为什么第一轮和第二轮早期都出现了不真实的高/低百分比：**这些数字从设计上就测不出任何东西**。
+
+教训：**在选定 hold-out 任务类型之前，必须先确认这个任务类型有可独立验证的 ground truth，而不是默认"题目存在=能评分"**。
+
+### 3.2 解决数据泄露：生成全新的、可验证的评测集
+
+为了拿到一批"模型训练时绝对没见过、又有真实 ground truth"的题目，写了 `gen_eval_task1.py`：
+
+1. 记录训练阶段用过的10个患者姓名组合（`USED_NAMES`，如 `("Peter","Stafford")`、`("Maria","Alvarez")` 等）。
+2. 从本地 FHIR Server 拉取 500 个患者记录（`GET /fhir/Patient?_count=500`），剔除 `USED_NAMES` 后剩 491 个未见患者。
+3. `random.seed(42)`，从491个候选里随机抽18个生成"查MRN"题目，再构造2个"查无此人"的负例（虚构姓名），共20题。
+4. 每题的标准答案 MRN 直接对照 FHIR 返回的 `Patient.id` 字段，权威可信，写入 `/workspace/medclaw-opd/data/eval_new_task1.json`。
+
+样例：`"What's the MRN of the patient with name Nichole Turner and DOB of 1964-05-16?..."`，`sol=['S6541572']`。
+
+这一步本质上是把"评测要测什么"这个问题，从依赖一个缺失的外部模块，转换成了一个可以本地、确定性、可复现地生成和验证的过程。
+
+### 3.3 第二次推翻：新评测集上 base=opd=10%，根因不在模型而在 prompt
+
+用新评测集跑出 `base=10%(2/20)`、`opd=10%(2/20)`——两个模型**表现完全一致**，这个"完全一致"本身就是一个强烈的信号：如果两个模型独立训练出了不同的能力，几乎不可能刚好踩中同一个分数。
+
+直接用 `curl` 复现模型的查询请求：
+
+```
+GET /fhir/Patient?name=Nichole+Turner&birthdate=1964-05-16   →  {"total": 0}   (不匹配，HAPI FHIR 不支持组合 name 参数搜索)
+GET /fhir/Patient?given=Nichole&family=Turner&birthdate=1964-05-16  →  {"total": 1, ...}  (正确写法)
+```
+
+确认根因：**模型一律使用了组合的 `name=FullName` 参数，而 HAPI FHIR 要求拆开的 `given=`、`family=`、`birthdate=` 分别传参**，前者永远查不到人，模型因此永远拿不到 MRN，自然两个模型都是低分。
+
+进一步抽样 `opd_train.jsonl` 中 GPT-5.4 judge 生成的 200 条训练 hint，统计 FHIR Patient 查询写法：
+
+| 写法 | 出现次数（200条抽样中） |
+|---|---|
+| `name=FullName`（错误） | 37 |
+| `given=`+`family=`（正确） | 2 |
+
+也就是说，**作为 OPD"老师"的 GPT-5.4 judge，自己对 HAPI FHIR 的查询规范理解就是错的，而且错误占绝对多数**。这解释了为什么即便 OPD 训练正常收敛（loss 从初始值降到约-0.3），student 也学不会正确查询写法——老师本身就没教对。
+
+### 3.4 验证性实验：零成本定位根因
+
+在不重新训练、只修改评测时系统提示的前提下（加一行 FHIR 查询格式示例），重跑评测：
+
+```
+"For Patient search, use separate given/family/birthdate params, e.g.:\n"
+"GET http://localhost:8080/fhir/Patient?given=John&family=Smith&birthdate=1980-01-01\n"
+"Do NOT use a combined 'name' parameter — it will not match.\n"
+```
+
+结果：`base=100%(20/20)`，`opd=100%(20/20)`。这个实验只花了约5分钟、零 GPU 成本，但直接把根因从"可能是训练/数据/算法问题"精确定位到了"prompt 缺一行格式说明"，避免了在错误假设下投入更多 GPU 时间去做无意义的重训。
 
 ---
 
-## 整体架构与原理
+## 4. 核心结论与分析
 
-### OPSD 是什么？
-
-**OPSD（Online Policy Self-Distillation，在线策略自蒸馏）** 是本项目第一轮训练采用的方法，属于 OPD（Online Policy Distillation）框架的一种变体，对应学术论文中的 OPCD（On-Policy Continual Distillation，arXiv 2602.12275）。核心思想：
-
-```
-传统离线蒸馏（SFT）:
-  Teacher 生成数据 → 收集完整数据集 → 离线训练 Student
-
-OPCD（在线策略蒸馏）:
-  每一轮对话 → Student 当场生成回答
-            → Judge 评估 + 生成 Hint
-            → Teacher（同模型 + Hint）算 logprobs
-            → 立刻梯度更新 Student
-            → 更新后的 Student 参与下一轮
-```
-
-"在线"的含义：训练信号来自**当前策略自身的输出**，而不是预先收集的静态数据。每条对话都是用-完-即-训。
-
-### 为什么 OPD 的 loss 是负数？
-
-OPD loss 定义为：
-
-```
-loss = -(teacher_logprob - student_logprob)
-```
-
-- `teacher_logprob`：teacher（同模型 + hint augmentation）对 student 回答 token 序列的对数概率
-- `student_logprob`：student 自身对这些 token 的对数概率
-
-当 teacher 比 student 更"认可"这些 token 时（teacher_logprob > student_logprob），loss 为负——**这是正常的、期望的状态**，说明 hint 提供了有效的改进方向，模型正在被往更好的分布拉动。
-
-### Self-OPCD vs OPD with External Teacher
-
-| | OPSD Run 1 | OPSD + 外部 judge（Run 2） | 真正的 OPD（理论，暂不可行）|
-|--|--|--|
-| **Judge** | 本地 Qwen3.5-9B | **GPT-5.4（外部 API）** | 更强外部模型 |
-| **Teacher**（提供 logprobs） | 本地 Qwen3.5-9B | 本地 Qwen3.5-9B | **更强外部模型（需要 logprobs）** |
-| **Student** | Qwen3.5-9B | Qwen3.5-9B | 小模型 |
-| teacher = student？ | ✅ 是（自蒸馏） | ✅ 是（仍然自蒸馏） | ❌ 否 |
-| Hint 质量 | 受限于自身能力 | **更强**，GPT 见过更多知识 | 最强 |
-| 闭源模型可行？ | ✅ | ✅ | ❌（需要 logprobs） |
-| 成本 | 纯本地 | 每条调用 3 次 GPT API | — |
-
-**关键洞察**：闭源大模型（GPT-4/Claude）没有 logprobs，但可以作为 **judge/hint 生成器**，而 teacher logprobs 仍然由本地模型提供。这是完全合法的架构。
-
-### 框架组件关系图
-
-```
-训练循环
-  │
-  ├── 对话线程（send_training_conversations）
-  │     每条 HuatuoGPT 数据 → Turn 1 + Turn 2 → OPD Server
-  │
-  ├── OPD Server（port 30010，OpenClaw-RL）
-  │     接收对话 → 记录 student 回答 → next_state 触发 judge
-  │     │
-  │     ├── Judge（3 票多数）→ 提取 hint
-  │     │     Self-OPCD:  → SGLang:20000 (Qwen3.5-9B)
-  │     │     GPT judge:  → judge_proxy:20001 → GPT-5.4 API
-  │     │
-  │     └── Teacher logprobs → SGLang:20000 (Qwen3.5-9B)
-  │           hint-augmented prompt → 重新算 logprobs
-  │
-  ├── Sample Queue（output_queue）
-  │     攒满 batch_size=16 个 Sample → 触发梯度更新
-  │
-  └── QLoRA 训练模型
-        base: Qwen3.5-9B（4-bit NF4 量化）
-        adapter: LoRA r=16, alpha=32, target: q/k/v/o_proj
-        optimizer: AdamW, lr=5e-7
-        每 5 步保存一次 checkpoint
-```
+1. **本轮 OPD 训练在 task1（MRN查询）任务类型上没有体现出任何可衡量的收益。** 无论是修复前的10%/10%还是修复后的100%/100%，base 和 OPD 始终表现一致。瓶颈完全在 prompt 工程层面，不在模型权重。
+2. **一旦 prompt 问题修复，这类任务出现天花板效应**（两个模型都满分），意味着 task1 已经不再适合作为衡量 OPD 价值的评测任务——它太简单，base 模型本身就有能力做对，只是缺一个格式提示。
+3. **本轮 OPD 训练数据的教师信号存在系统性质量问题**：GPT-5.4 judge 在生成 hint 时，绝大多数情况下示范的是错误的 FHIR 查询语法。这是一个比"训练没收敛"更深层的问题——即使后续解决了所有工程细节让训练完全收敛，student 也无法学到一个它的 teacher 自己都不掌握的正确行为。这提示：**在用 LLM 当 judge/teacher 生成训练信号之前，应该先对 judge 在目标领域的知识做单独的正确性抽样校验**，而不是默认"更大的模型=更对的示范"。
+4. **要真正检验 OPD 在 MedAgentBench 上的价值，需要更难、不存在天花板效应的任务**（task8-10，多步骤、条件分支的写操作任务），但这批任务同样缺官方 `refsol.py`，需要自建基于真实 FHIR 写后状态校验的验证器（比对写入前后的 FHIR 资源差异），或退而求其次用 LLM-judge 直接对轨迹打分（精度更低、可能重复第3点的问题）。这部分工作用户在本轮结束时明确选择暂缓（在"自建task8-10验证器" / "用GPT-5.4直接当judge打分" / "先停下来整理报告"三个选项中选择了后者），尚未开始。
 
 ---
 
-## 训练流程步骤
-
-### 完整流程（按时序）
-
-```
-Step 1: 申请服务器 & 搭建环境
-  ├── A800 80GB × 1（117.50.216.160，SSH port 23）
-  ├── CUDA 12.8（镜像名 cuda130，实际 nvcc 版本为 12.8）
-  ├── Python 3.12（conda env: py312）
-  ├── pip install: torch 2.11+cu130, sglang 0.5.12, slime 0.2.2, peft, bitsandbytes
-  └── 上传代码：D:\OnPolicy → /workspace/OnPolicy/
-
-Step 2: 启动 SGLang 推理服务
-  ├── 模型：Qwen3.5-9B（/workspace/Qwen3.5-9B，从 ModelScope 下载）
-  ├── 端口：20000
-  ├── 关键参数：--mem-fraction-static 0.3（防 OOM）
-  └── 重要：enable_thinking=False（禁用思维链，避免回答被截断）
-
-Step 3: 准备数据集
-  ├── 训练集：train_huatuo_2000.jsonl（HuatuoGPT，12科室各166条）
-  └── 评测集：eval_huatuo_200.jsonl（同源 hold-out，严格去重，0重叠）
-
-Step 4: 收集 Baseline（训练前快照）
-  ├── 脚本：run_collect_baseline.py → SGLang API
-  ├── 必须在训练前跑，否则 before/after 对比无效
-  └── 输出：/workspace/eval_results/baseline_responses.jsonl
-
-Step 5: Self-OPCD 训练
-  ├── 脚本：run_self_opd.py
-  ├── OPD Server port: 30010，PRM/judge port: 20000（Self）
-  ├── 对话结构：Turn1(question) + Turn2(reference答案作为next_state)
-  ├── 110 步，每步 ~3 分钟，约 5.5 小时
-  └── WandB 追踪：http://103.139.212.228:3005/johnson/medical-opd
-
-Step 6: 评测 & 对比
-  ├── 推理方式：transformers 4-bit（因为合并的LoRA无法被SGLang加载）
-  ├── run_eval_base_tf.py → baseline_responses_tf.jsonl
-  ├── run_eval_lora.py → trained_responses.jsonl
-  ├── run_score.py → GPT-5.4 打分 → score_comparison_tf.jsonl
-  └── 结果：Baseline 3.574 → Trained 3.521（-0.053）
-
-Step 7: GPT-5.4 Judge 训练（当前进行中）
-  ├── 启动 judge_proxy.py（port 20001）
-  │     return_logprob=False → GPT-5.4 API（judge/hint生成）
-  │     return_logprob=True  → SGLang:20000（teacher logprobs）
-  └── 修改 OPDArgs.prm_router_port = 20001
-```
-
----
-
-## 环境配置
-
-### 服务器信息
-
-| 项目 | 配置 |
-|------|------|
-| GPU | NVIDIA A800-SXM4-80GB × 1 |
-| 显存 | 80 GB |
-| CPU | 16 核 |
-| 内存 | 240 GB |
-| 系统盘 | 178 GB（已用 33 GB）|
-| CUDA | 12.8（nvcc，镜像名 cuda130 ≠ 实际版本） |
-| Python | 3.12（conda env: py312）|
-
-### 关键依赖版本
-
-```
-torch           2.11.0+cu130
-sglang          0.5.12.post1
-slime           0.2.2
-transformers    4.57.6（需 >=4.57 以支持 Qwen3.5）
-peft            最新
-bitsandbytes    最新
-wandb           0.27.0
-```
-
-### SGLang 启动命令
-
-```bash
-# 训练期间（低显存分配给 KV cache，腾出空间给训练）
-python -m sglang.launch_server \
-  --model-path /workspace/Qwen3.5-9B \
-  --port 20000 \
-  --mem-fraction-static 0.3 \
-  --served-model-name Qwen3.5-9B
-```
-
-**为什么是 0.3**：SGLang 默认 mem-fraction=0.9，会占满 70+ GB，训练的 QLoRA 前向没有空间。设 0.3 后 SGLang 占 ~25 GB，留 ~55 GB 给训练。
-
----
-
-## 数据集准备
-
-### 训练集：HuatuoGPT-sft-data-v1
-
-- **来源**：[FreedomIntelligence/HuatuoGPT-sft-data-v1](https://huggingface.co/FreedomIntelligence/HuatuoGPT-sft-data-v1)
-- **总量**：226k 条真实医患对话
-- **采样**：12 科室各 166 条，共 2000 条，`random.seed(42)`
-- **字段**：`{instruction, output, dept}`
-- **科室**：内分泌代谢、心血管、呼吸、消化、肾脏泌尿、神经、感染免疫、外科骨科、妇产儿科、急诊重症、药理用药、检验影像
-
-### 评测集：HuatuoGPT Hold-out
-
-- **来源**：同一数据集，但**严格排除训练集**（MD5 指纹去重，0 重叠）
-- **数量**：200 条（12 科室各 16-17 条）
-- **意义**：与训练同域（同格式、同难度），before/after 对比有效
-
-> **为什么不用 CMB**：最初使用 CMB-Exam 作为评测集，但发现其包含考研政治、护理等与华佗训练域不一致的科目（训练-评测域不匹配），改为华佗 hold-out 后对比更公平。
-
----
-
-## 脚本说明
-
-| 脚本 | 用途 |
-|------|------|
-| `scripts/sample_datasets_v2.py` | 从 HuatuoGPT 采样训练集，12科室均衡 |
-| `scripts/sample_eval_huatuo.py` | 采样评测集，严格去重 |
-| `scripts/run_self_opd.py` | **核心**：Self-OPCD 训练主脚本（WandB 集成）|
-| `scripts/judge_proxy.py` | **GPT judge 代理**：路由 judge→GPT-5.4，teacher→SGLang |
-| `scripts/run_collect_baseline.py` | 训练前通过 SGLang 收集 baseline 回答 |
-| `scripts/run_eval_lora.py` | 训练后通过 transformers+LoRA 收集回答 |
-| `scripts/run_eval_base_tf.py` | 同等方式收集 baseline（公平对比用）|
-| `scripts/run_score.py` | GPT-5.4 对 baseline vs trained 打分对比 |
-| `scripts/merge_bf16.py` | 将 LoRA adapter 合并到 bf16 base model |
-
----
-
-## Bug 记录与修复
-
-### Bug 1：`element 0 of tensors does not require grad`
-
-**现象**：训练第一步后立即崩溃，`avg_loss.backward()` 报错。
-
-**根因**：训练目录里已有旧的 `lora_checkpoints/latest`（上次测试留下的），脚本在加载 checkpoint 时走了 `if os.path.exists(lora_latest):` 分支，但该分支**缺少** `prepare_model_for_kbit_training(base)` 调用。这个函数负责为 4-bit 量化模型启用梯度流，跳过后 LoRA 参数虽然存在，但梯度无法通过冻结的 base 层传播。
-
-**修复**：将 `prepare_model_for_kbit_training` **移到 if/else 之前**，无论是新建还是续训都先调用：
-
-```python
-# 修复前（有Bug）
-if os.path.exists(lora_latest):
-    base = AutoModelForCausalLM.from_pretrained(...)
-    model = PeftModel.from_pretrained(base, lora_latest)  # 没有prepare
-else:
-    base = AutoModelForCausalLM.from_pretrained(...)
-    base = prepare_model_for_kbit_training(base)           # 只在新建时调用
-    model = get_peft_model(base, lora_cfg)
-
-# 修复后
-base = AutoModelForCausalLM.from_pretrained(...)
-base = prepare_model_for_kbit_training(base)               # 始终调用
-if os.path.exists(lora_latest):
-    model = PeftModel.from_pretrained(base, lora_latest, is_trainable=True)  # 加 is_trainable=True
-else:
-    model = get_peft_model(base, lora_cfg)
-```
-
-### Bug 2：Thinking Chain 混入回答
-
-**现象**：收集到的回答都是 "Thinking Process: 1. Analyze the Request..." 英文思维链，实际医学答案被截断。
-
-**根因**：Qwen3.5-9B 默认启用 thinking mode（内置 chain-of-thought），500 token 的 `max_tokens` 远不够容纳完整思维链+答案。
-
-**修复**：在所有 API 调用中加入 `"chat_template_kwargs": {"enable_thinking": False}`，同时 OPD server 的对话调用也要加（因为 OPD server 会透传非标准字段）。
-
-```python
-# 修复：所有 SGLang 推理调用均加此参数
-json={
-    ...,
-    "chat_template_kwargs": {"enable_thinking": False},
-}
-```
-
-### Bug 3：CUDA OOM（多次）
-
-**现象**：训练过程中报 `torch.OutOfMemoryError: CUDA out of memory`。
-
-**根因分析**：
-
-1. **旧 SGLang 进程未释放显存**：`kill` 命令杀死进程后，CUDA context 未被 OS 立刻回收，`nvidia-smi` 显示 `[Not Found]` 进程仍占用 26 GB，导致后续训练可用显存不足。
-
-2. **Qwen3.5-9B 是 Mamba 混合架构**：前向传播中的 `chunk_gated_delta_rule` 操作的激活内存随 `MAX_LEN` 二次增长，远超普通 Transformer。`MAX_LEN=1024` 时训练进程占 ~50 GB。
-
-**修复**：
-- `MAX_LEN: 1024 → 256`（医学 QA 典型答案 100-200 tokens，256 足够）
-- `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（防止内存碎片）
-- SGLang `--mem-fraction-static: 0.3`（压缩 KV cache，腾出训练空间）
-- 操作前彻底清理所有 GPU 进程再重启
-
-### Bug 4：合并后的 LoRA 模型 SGLang 无法加载
-
-**现象**：将 QLoRA 合并后的模型用 SGLang 加载，报错 `Qwen3_5ForCausalLM has no SGlang implementation`。
-
-**根因**：用 `AutoModelForCausalLM.from_pretrained` 加载 Qwen3.5-9B 时，transformers 将其识别为 `Qwen3_5ForCausalLM`，但 SGLang 支持的是原始的 `Qwen3_5ForConditionalGeneration` 架构（两者对应不同的 `config.json` 中 `architectures` 字段）。合并 LoRA 时也保存了新的 architectures 值，导致 SGLang 找不到对应实现。
-
-**解决方案**：评测时改用 transformers 直接推理（不经过 SGLang），确保 baseline 和 trained 使用完全相同的推理路径（都是 transformers 4-bit），消除推理方式不一致带来的误差。
-
-### Bug 5：`max_tokens` vs `max_completion_tokens`
-
-**现象**：调用 GPT-5.4 API 时返回 400 错误：`'max_tokens' is not supported, use 'max_completion_tokens' instead`。
-
-**修复**：将所有对 GPT-5.4 的调用中 `max_tokens` 改为 `max_completion_tokens`。
-
-```python
-# GPT-5.4 专用
-r = httpx.post(GPT_URL, json={
-    "model": "gpt-5.4",
-    "messages": [...],
-    "max_completion_tokens": 30,  # 不是 max_tokens
-    "temperature": 0,
-}, ...)
-```
-
----
-
-## 超参数分析
-
-### 训练超参数
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| `lr` | `5e-7` | 极小的学习率。OPD 是在线训练，每步只更新少量 token，过大 lr 会导致 loss 剧烈波动甚至发散 |
-| `batch_size` | 16 | 每攒 16 个 OPD Sample 才做一次梯度更新。太小不稳定，太大等待时间长 |
-| `MAX_LEN` | 256 | 截断序列长度。主要是为了控制 Mamba 架构的激活内存；医学 QA 一般 100-200 tokens 足够 |
-| `save_every` | 5 | 每 5 步保存一次 LoRA checkpoint |
-| `max_new_tokens`（Student）| 400-405 | 对话 Turn 1 的生成长度限制 |
-
-### QLoRA 参数
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| `load_in_4bit` | True | NF4 量化，节省约 75% 显存 |
-| `bnb_4bit_compute_dtype` | bfloat16 | 计算时用 bf16，精度/速度均衡 |
-| `bnb_4bit_use_double_quant` | True | 对量化系数再量化，额外节省 ~0.4 bits/weight |
-| `lora_r` | 16 | LoRA 秩，影响适配器容量和参数量 |
-| `lora_alpha` | 32 | 缩放因子，等效学习率 = lr × alpha/r = lr × 2 |
-| `target_modules` | q,k,v,o_proj | 只对 attention 投影层加 LoRA，不包含 FFN（Mamba 层不加）|
-| `lora_dropout` | 0.05 | 轻微正则化 |
-| `trainable params` | 2,228,224 / 8,956,031,488 | 仅 0.025% 参数可训练 |
-
-### OPD Server 参数
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| `prm_m` | 3 | Judge 投票次数（多数票决定接受/拒绝）|
-| `prm_temperature` | 0.7 | Judge 的生成温度（适度随机）|
-| `prm_max_new_tokens` | 1024 | Judge 输出最大长度 |
-| `distill_topk` | 0 | 使用 token-level KL 而非 top-k |
-
-### 训练数据设计
-
-```
-Turn 1（驱动 student 生成）：
-  messages = [system: "你是专业医学助手", user: <instruction>]
-  → Student 生成回答（被 OPD 记录 logprobs）
-
-Turn 2（提供 next_state，触发 judge）：
-  messages = [..., assistant: <student_reply>, user: "参考一个更优秀的回答：<ref[:300]>"]
-  → 参考答案的前 300 字符作为 next_state
-  → Judge 看 student 回答 vs 参考答案，提取改进 hint
-```
-
-**设计原理**：OPD 的"信号"来自 next_state——下一条消息。我们把华佗的参考答案作为 next_state，模拟"用户指出更好答案"的场景，judge 可以比较 student 和参考答案的差距，生成有针对性的 hint。
-
----
-
-## 训练日志分析
-
-### 第一轮：Self-OPCD（Qwen3.5-9B judge）
-
-**运行时间**：约 5.5 小时（2026-06-01 22:53 → 2026-06-02 07:25）
-
-**总体数据**：
-
-| 指标 | 数值 |
-|------|------|
-| 总步数 | 110 |
-| 总样本数 | 1760 |
-| 接受率 | 88%（1760/2000）|
-| 每步耗时 | ~3 分钟 |
-| 最终 avg_loss | -0.8354 |
-
-**Loss 趋势分析**：
-
-```
-Step 1:    loss=-0.7829  avg=-0.7829  （起点）
-Step ~30:  avg≈-0.8600  （最低点）
-Step 110:  loss=-0.7994  avg=-0.8354  （终点）
-```
-
-- **Step 1-30 avg_loss 下降**：student 与 teacher（hint augmented）的分布差距在扩大，说明 hint 提供了有效的改进方向，student 还没学到
-- **Step 30-110 avg_loss 缓慢回升**：student 开始追上 teacher，gap 逐渐缩小——这是**正常的收敛迹象**
-- **每步 loss 波动大（-0.55 到 -1.23）**：因为 12 个科室的医学问题难度差异大，有些 student 本来就答得好（gap 小），有些差（gap 大）
-
-**关键日志片段**：
-
-```
-# OPD Pipeline 正常工作的标志
-22:54:36 submitted sample index=0 prompt_len=54 response_len=405 hint_len=350
-22:58:47 Step 1 | loss=-0.7829 | avg_loss=-0.7829 | tokens=4003 | queue=1
-
-# judge 评分示例（3票多数）
-[OpenClaw-OPD] PRM eval session=xxx eval_votes=[-1,-1,-1] eval_score=-1.0
-[OpenClaw-OPD] session=xxx accepted hint_len=311 votes=[1,1,1]
-# 注：eval_votes 和 judge_votes 是两个独立的评估，前者评估质量，后者决定是否接受
-
-# 训练结束
-07:25:48 对话线程结束且队列为空，训练完成
-110 步 | Loss 趋势: -0.7829 → -0.7994 ↓ 下降
-```
-
-**Tokens per step 分析**：
-
-- 前 105 步稳定在约 4000 tokens/step（16个样本 × 平均 250 tokens）
-- 第 108 步：2645 tokens（对话线程开始耗尽，最后几个 batch 不满）
-- 第 109-110 步：510, 255 tokens（最后1-2个样本凑的 batch）
-
-### 评测结果详解
-
-**评测方法**：
-- Judge：GPT-5.4（外部 API）
-- 评分维度：准确性、完整性、简洁性（各 1-5 分，取平均）
-- 推理方式：两边均用 transformers 4-bit，确保公平
-
-**结果**：
-
-```
-Baseline avg score:  3.574
-Trained  avg score:  3.521
-Delta:               -0.053
-```
-
-| 科室 | Baseline | Trained | Delta |
-|------|---------|---------|-------|
-| 肾脏泌尿 | 3.44 | 3.69 | +0.25 ✅ |
-| 药理用药 | 3.56 | 3.65 | +0.08 ✅ |
-| 呼吸 | 3.60 | 3.67 | +0.06 ✅ |
-| 急诊重症 | 3.58 | 3.58 | 0.00 |
-| 外科骨科 | 3.44 | 3.40 | -0.04 |
-| 消化 | 3.56 | 3.50 | -0.06 |
-| 神经 | 3.69 | 3.61 | -0.08 |
-| 内分泌代谢 | 3.60 | 3.48 | -0.12 |
-| 妇产儿科 | 3.50 | 3.37 | -0.13 |
-| 检验影像 | 3.64 | 3.49 | -0.15 |
-| 心血管 | 3.48 | 3.31 | -0.17 |
-| 感染免疫 | 3.75 | 3.52 | -0.23 |
-
----
-
-## 经验总结与教训
-
-### 1. `prepare_model_for_kbit_training` 必须在加载 adapter 之前调用
-
-这是 QLoRA 训练中最容易忽略的坑。无论是新建 LoRA 还是续训，都要先 prepare base model，否则梯度无法流过冻结层。
-
-### 2. Qwen3.5-9B 是 Mamba 混合架构，激活内存远超普通 Transformer
-
-训练时必须：
-- 设置 `MAX_LEN ≤ 256`（256 就够医学 QA 用了）
-- 设置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
-- SGLang `--mem-fraction-static ≤ 0.35`（给训练留足空间）
-
-### 3. 使用 Thinking Model 必须显式关闭 thinking
-
-Qwen3.5-9B 默认开启 thinking mode，收集到的回答全是 chain-of-thought 而非实际答案。所有推理调用都要加：
-```python
-"chat_template_kwargs": {"enable_thinking": False}
-```
-
-### 4. OPD 的 judge 和 teacher 用同一个 `_prm_url`
-
-OpenClaw-OPD 通过 `return_logprob` 字段区分两类调用：
-- `False` → judge/eval（只需文本生成）
-- `True` → teacher logprobs（需要 SGLang 的 `/generate` 端点）
-
-利用这个特性可以写代理服务器，让外部 LLM 只处理 judge 调用，本地 SGLang 处理 teacher logprobs 调用。
-
-### 5. Self-OPCD 的效果局限
-
-Self-OPCD 的 teacher 是同一个模型加上 hint，理论上限等于"如果这个模型知道 hint 的内容，它能多好"。如果模型本身对某个科室的知识不足，生成的 hint 质量也不高，形成负反馈。这解释了为什么感染免疫、心血管等下降——那些科室对模型来说本来就难，自己评自己效果有限。
-
-### 6. 合并 QLoRA 后无法用 SGLang 加载
-
-`merge_and_unload()` 后保存的模型，`config.json` 中 `architectures` 从 `Qwen3_5ForConditionalGeneration` 变成了 `Qwen3_5ForCausalLM`，后者没有 SGLang 实现。**评测阶段直接用 transformers 推理更简单**，不需要重新走 SGLang。
-
-### 7. 训练和评测推理方式必须一致
-
-首次评测时，baseline 用 SGLang（thinking OFF，greedy），trained 用 transformers 4-bit，两者推理实现细节不同（注意力实现、采样算法），导致结果不可比。改成两边都用 transformers 4-bit 后，结果更可信。
-
----
-
-## 下一步计划
-
-### 进行中：GPT-5.4 Judge 训练
-
-架构变化：`prm_router_port = 20001`（指向 judge_proxy.py 代理）
-
-- Judge（hint 生成）→ GPT-5.4 API（质量更高）
-- Teacher logprobs → 本地 SGLang:20000（不需要外部 logprobs）
-
-预期效果：GPT-5.4 能生成更准确、更有针对性的 hint，特别是对感染免疫、心血管等难度较高的科室。
-
-### 后续可探索
-
-1. **接入线上 nanobot**：目前 nanobot 使用闭源 API（无 logprobs），需要单独部署本地模型实例作为 student，线上流量做 next_state
-2. **增加训练步数**：110 步对 9B 模型偏少，建议 500+ 步才能看到稳定趋势
-3. **DPO/GRPO**：完全绕开 logprobs 的方式，可以直接用 GPT-4 做偏好打标
-4. **更大的参考答案窗口**：当前 next_state 只取参考答案前 300 字，可以尝试全量或摘要化
-
----
-
-## WandB 追踪
-
-- 项目：http://103.139.212.228:3005/johnson/medical-opd
-- Run 1（Self-OPCD）：`qwen3.5-9b-opcd-lr5e-07-bs16`，110 步
-- Run 2（GPT judge）：进行中
-
-
-
-
-
-
-
-
-真正的OPD需要达到的条件
-<img width="1401" height="894" alt="image" src="https://github.com/user-attachments/assets/fddfc10d-b44b-427b-941e-49441e90f00e" />
-<img width="1541" height="657" alt="image" src="https://github.com/user-attachments/assets/447a49a4-eeb4-471e-9dd3-2e6f5ccc3509" />
-<img width="1557" height="906" alt="image" src="https://github.com/user-attachments/assets/e55f741a-1b83-4eeb-a62f-5ac990bb6ed8" />
-<img width="1446" height="834" alt="image" src="https://github.com/user-attachments/assets/97d74423-df7a-4315-a98a-288815fa0f97" />
-<img width="1158" height="804" alt="image" src="https://github.com/user-attachments/assets/f08b27f5-cd12-4bd9-b7e2-8cb286d97686" />
-
-
-第一次训练曲线（tokens最后一步暴跌是因为数据收集的不够batch-size了）：
-<img width="2436" height="801" alt="image" src="https://github.com/user-attachments/assets/4a437929-ce99-419a-b6c8-8588a5aea1bb" />
-
-
-
-
-
+## 5. 遗留产物（供下一轮直接复用）
+
+| 产物 | 路径 | 说明 |
+|---|---|---|
+| 干净 rollout 数据 | `/workspace/medclaw-opd/data/rollouts_raw.jsonl` | 240条，`/no_think`处理后无思考块残留 |
+| OPD 训练数据 | `/workspace/medclaw-opd/data/opd_train.jsonl` | 668条，**已知含FHIR语法缺陷**，不建议直接复用于下一轮训练 |
+| OPD merged checkpoint | `/workspace/medclaw-opd/checkpoints/qwen3-8b-opd-merged/` | ~16.38GB，本轮证明在task1上无增益 |
+| 无泄露评测集 | `/workspace/medclaw-opd/data/eval_new_task1.json` | 20题，来自491个未训练用过的FHIR患者，ground truth可信 |
+| 诊断脚本 | `05_eval_promptfix.py` / `eval_launcher_pf.py` | 用于零成本验证"prompt vs 模型能力"假设，建议保留作为标准排查工具 |
+| 评测集生成脚本 | `gen_eval_task1.py` | 可重新跑生成另一批不重叠的评测题，便于多次独立评测取平均 |
+
+## 6. 给下一轮的建议
+
+- 不要再用 task2-10 中除 task1 外的任何任务类型做"自动评分"评测，除非先解决 `refsol.py` 缺失问题。
+- 如果继续用 GPT-5.4 当 judge/teacher，建议先单独抽样校验它在 FHIR 查询语法等领域细节上的正确率，而不是默认信任。
+- 评测 prompt 和训练 rollout 收集 prompt 应该保持完全一致（本轮已经做到，但值得作为强制检查项保留），否则不同阶段的系统提示差异本身就会成为干扰变量。
+- 验证假设时优先选"改prompt不重训"这种低成本实验，确认问题边界后再决定是否值得投入GPU时间重训。
