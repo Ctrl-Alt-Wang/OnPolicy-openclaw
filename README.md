@@ -191,3 +191,15 @@ GET /fhir/Patient?given=Nichole&family=Turner&birthdate=1964-05-16  →  {"total
 - 如果继续用 GPT-5.4 当 judge/teacher，建议先单独抽样校验它在 FHIR 查询语法等领域细节上的正确率，而不是默认信任。
 - 评测 prompt 和训练 rollout 收集 prompt 应该保持完全一致（本轮已经做到，但值得作为强制检查项保留），否则不同阶段的系统提示差异本身就会成为干扰变量。
 - 验证假设时优先选"改prompt不重训"这种低成本实验，确认问题边界后再决定是否值得投入GPU时间重训。
+
+第一次:
+<img width="2433" height="929" alt="image" src="https://github.com/user-attachments/assets/46e6ace0-0715-40dc-bb1f-a33c98d253d7" />
+<img width="2433" height="510" alt="image" src="https://github.com/user-attachments/assets/edcaf8cd-6660-4c34-a611-3fb145add6a8" />
+
+第二次
+<img width="2400" height="930" alt="image" src="https://github.com/user-attachments/assets/4c62541c-9823-4893-be7a-7d3d769e9963" />
+<img width="2448" height="504" alt="image" src="https://github.com/user-attachments/assets/e03b576a-a98a-454f-9bb9-17f3aa35f723" />
+
+
+
+
